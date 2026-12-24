@@ -202,6 +202,26 @@ Sécurité : la connexion est en clair (PLAINTEXT) et le port n'est publié que 
 
 L'idempotence ne supprime pas les doublons applicatifs (par exemple, deux appels à `publish` pour le même événement).
 
+### Client HTTP partagé (ingestion)
+
+Le client HTTP commun utilise les paramètres suivants par défaut :
+
+| Variable d'environnement | Défaut | Description |
+|---|---:|---|
+| `HTTP_CONNECT_TIMEOUT_SECONDS` | `5` | Timeout de connexion |
+| `HTTP_READ_TIMEOUT_SECONDS` | `20` | Timeout de lecture |
+| `HTTP_MAX_ATTEMPTS` | `5` | Nombre total de tentatives, tentative initiale incluse |
+| `HTTP_BACKOFF_BASE_SECONDS` | `1` | Base du backoff exponentiel avec jitter |
+| `HTTP_BACKOFF_MAX_SECONDS` | `30` | Plafond du backoff calculé |
+
+Le client réessaie les erreurs réseau temporaires, les réponses HTTP 5xx et les 429. Pour un 429, il respecte `Retry-After` si l'en-tête est fourni ; sinon il utilise le backoff. Les autres réponses HTTP 4xx ne sont pas réessayées.
+
+Python ne charge pas automatiquement `.env`. Dans PowerShell, les variables peuvent être définies dans la session qui lance le programme, par exemple :
+
+```powershell
+$env:HTTP_MAX_ATTEMPTS = "4"
+```
+
 ## Documentation
 
 - [Architecture](docs/architecture.md)

@@ -1,3 +1,4 @@
 # Python 3.11
 confluent-kafka==2.16.2   # Kafka client (librdkafka) with idempotent producer
+requests==2.32.5          # HTTP client for external API connectors
 pytest==9.0.3             # tests
