@@ -158,6 +158,12 @@ $env:USGS_POLL_INTERVAL_SECONDS = "60"
 
 Le connecteur utilise un cache en mémoire limité à la fenêtre glissante du flux pour éviter de retourner plusieurs fois la même version pendant un même processus. Il ne publie pas dans Kafka et ne remplace pas la déduplication durable prévue avec l’Outbox.
 
+## Connecteur Open-Meteo (sans Kafka)
+
+Le connecteur récupère des prévisions horaires issues de modèles, pas des observations directes de stations. Les lieux doivent être fournis via `OPEN_METEO_LOCATIONS` ; les commandes PowerShell, le format JSON et les limites sont décrits dans [la documentation du connecteur Open-Meteo](docs/phase-2-open-meteo-connector.md).
+
+Attribution des données : [Weather data by Open-Meteo.com](https://open-meteo.com/), sous licence [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 ## 11. Consommateur
 
 ```powershell
