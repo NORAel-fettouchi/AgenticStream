@@ -135,6 +135,29 @@ Attendu :
 
 Options : `--count 5` (plusieurs événements), `--malformed` (ajoute un message invalide).
 
+## Connecteur USGS (sans Kafka)
+
+Récupération unique et affichage des événements normalisés en lignes JSON :
+
+```powershell
+python -m ingestion.connectors.usgs --once
+```
+
+Polling continu (arrêt propre avec `Ctrl+C`) :
+
+```powershell
+python -m ingestion.connectors.usgs
+```
+
+Configuration facultative :
+
+```powershell
+$env:USGS_FEED_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_hour.geojson"
+$env:USGS_POLL_INTERVAL_SECONDS = "60"
+```
+
+Le connecteur utilise un cache en mémoire limité à la fenêtre glissante du flux pour éviter de retourner plusieurs fois la même version pendant un même processus. Il ne publie pas dans Kafka et ne remplace pas la déduplication durable prévue avec l’Outbox.
+
 ## 11. Consommateur
 
 ```powershell
