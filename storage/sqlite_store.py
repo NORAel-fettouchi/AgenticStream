@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS predictions (
     feature_json     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_predictions_entity_type ON predictions (entity_type);
+CREATE TABLE IF NOT EXISTS investigations (investigation_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, trigger_json TEXT, tools_json TEXT, result_json TEXT, confidence REAL, decision TEXT, requires_human INTEGER, created_at TEXT NOT NULL);
 """
 
 
@@ -357,6 +358,20 @@ class HistoricalStore:
             rows = self._db.execute("SELECT * FROM predictions WHERE entity_type = ?", (entity_type,)).fetchall()
         return [dict(r) for r in rows]
 
+    def insert_investigation(self, investigation_id, trace_id, trigger=None, tools=None, result=None, confidence=None, decision=None, requires_human=False):
+        import json
+        created_at = self._utc_now()
+        with self._write_transaction() as connection:
+            cursor = connection.execute(
+                "INSERT OR REPLACE INTO investigations (investigation_id, trace_id, trigger_json, tools_json, result_json, confidence, decision, requires_human, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (investigation_id, trace_id, json.dumps(trigger) if trigger is not None else None, json.dumps(tools) if tools is not None else None, json.dumps(result) if result is not None else None, confidence, decision, 1 if requires_human else 0, created_at),
+            )
+            return cursor.rowcount >= 1
+
+    def get_investigations(self):
+        self._ensure_open()
+        rows = self._db.execute("SELECT * FROM investigations").fetchall()
+        return [dict(r) for r in rows]
     def close(self) -> None:
         if not self._closed and self._connection is not None:
             self._connection.close()
