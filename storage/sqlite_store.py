@@ -250,61 +250,6 @@ class HistoricalStore:
                 (feature_id, entity_type, entity_id, feature_version, feature_json, computed_at),
             )
             return cursor.rowcount >= 1
-        if not self._closed and self._connection is not None:
-            self._connection.close()
-            self._closed = True
-
-
-    def get_features(self, feature_version=None):
-        self._ensure_open()
-        if feature_version is None:
-            rows = self._db.execute("SELECT * FROM features").fetchall()
-        else:
-            rows = self._db.execute("SELECT * FROM features WHERE feature_version = ?", (feature_version,)).fetchall()
-        return [dict(r) for r in rows]
-
-    def get_feature_matrix(self, feature_version=None):
-        import json
-        rows = self.get_features(feature_version)
-        feature_names = []
-        matrix = []
-        for r in rows:
-            try:
-                obj = json.loads(r["feature_json"])
-            except Exception:
-                continue
-            if not feature_names:
-                feature_names = list(obj.keys())
-            vec = [float(obj.get(k, 0.0)) for k in feature_names]
-            matrix.append(vec)
-        return feature_names, matrix
-
-    def insert_prediction(
-        self,
-        prediction_id,
-        model_version,
-        entity_type,
-        entity_id,
-        anomaly_score,
-        is_anomaly,
-        threshold=None,
-        feature_json=None,
-    ):
-        predicted_at = self._utc_now()
-        with self._write_transaction() as connection:
-            cursor = connection.execute(
-                "INSERT OR REPLACE INTO predictions (prediction_id, model_version, entity_type, entity_id, anomaly_score, is_anomaly, threshold, predicted_at, feature_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (prediction_id, model_version, entity_type, entity_id, float(anomaly_score), 1 if is_anomaly else 0, threshold, predicted_at, feature_json),
-            )
-            return cursor.rowcount >= 1
-
-    def get_predictions(self, entity_type=None):
-        self._ensure_open()
-        if entity_type is None:
-            rows = self._db.execute("SELECT * FROM predictions").fetchall()
-        else:
-            rows = self._db.execute("SELECT * FROM predictions WHERE entity_type = ?", (entity_type,)).fetchall()
-        return [dict(r) for r in rows]
 
 
     def get_features(self, feature_version=None):

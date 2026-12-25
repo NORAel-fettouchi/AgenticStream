@@ -2,3 +2,8 @@
 confluent-kafka==2.16.2   # Kafka client (librdkafka) with idempotent producer
 requests==2.32.5          # HTTP client for external API connectors
 pytest==9.0.3             # tests
+
+fastapi==0.168.5
+streamlit==1.69.0
+uvicorn==0.58.0
+httpx==0.29.0

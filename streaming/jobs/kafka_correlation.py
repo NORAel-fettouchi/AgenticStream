@@ -1,38 +1,19 @@
+
 """Kafka source job with USGS/GDACS cross-source correlation (Phase 3.8).
 
 Reads normalized events from Kafka ``data.raw``, correlates USGS earthquake
 observations with GDACS earthquake notifications using the Phase 3.7
-deterministic correlation engine, and writes correlation results to the
-existing ``data.features`` Kafka topic.
-
-This job runs independently of the Phase 3.6 USGS event-time window job.
-Both jobs consume from ``data.raw`` with their own consumer groups. The
-Phase 3.6 job is unchanged.
-
-Event-time semantics are strictly respected:
-
-* USGS ``event_time`` (earthquake origin time) is used only as data inside
-  the correlation engine. It is never assigned to a Flink watermark in this
-  job.
-* GDACS ``event_time`` (notification/update time) is never used as an
-  occurrence time. The GDACS ``active_from`` / ``active_to`` interval is
-  used by the Phase 3.7 engine for temporal compatibility.
-* Open-Meteo events are ignored. Their future ``valid_time`` values never
-  advance any watermark here because this job uses
-  ``WatermarkStrategy.no_watermarks()``.
-
-State is bounded: USGS and GDACS events are kept in ``ListState`` with a
-processing-time TTL. Correlation results are deduplicated using the
-deterministic ``correlation_id`` from Phase 3.7, stored in a ``ValueState``
-with the same TTL.
+deterministic correlation engine, and writes correlation results to
+``data.features``.
 """
 
 from __future__ import annotations
 
 import json
 
-from pyflink.common import Duration, Types, WatermarkStrategy
+from pyflink.common import Types, WatermarkStrategy
 from pyflink.common.serialization import SimpleStringSchema
+from pyflink.common.time import Time
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.datastream.connectors.kafka import (
     KafkaSink,
@@ -71,12 +52,7 @@ from streaming.event_parser import (
 
 
 class CorrelationCoProcessFunction(KeyedCoProcessFunction):
-    """Correlate USGS and GDACS events using bounded Flink keyed state.
-
-    Both input streams share one key (``GLOBAL_KEY``), so all events are
-    processed by the same task instance. This avoids cell-boundary misses
-    and simplifies deterministic deduplication by ``correlation_id``.
-    """
+    """Correlate USGS and GDACS events using bounded Flink keyed state."""
 
     def __init__(
         self,
@@ -93,17 +69,23 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
         """Initialize Flink state with processing-time TTL."""
 
         ttl_config = (
-            StateTtlConfig.new_builder(Duration.of_millis(self.state_ttl_ms))
-            .set_update_type(StateTtlConfig.UpdateType.CreateAndAccess)
-            .set_state_visibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+            StateTtlConfig.new_builder(Time.milliseconds(self.state_ttl_ms))
+            .set_update_type(StateTtlConfig.UpdateType.OnReadAndWrite)
+            .set_state_visibility(
+                StateTtlConfig.StateVisibility.NeverReturnExpired
+            )
             .build()
         )
 
-        usgs_descriptor = ListStateDescriptor("usgs_events", Types.STRING())
+        usgs_descriptor = ListStateDescriptor(
+            "usgs_events", Types.STRING()
+        )
         usgs_descriptor.enable_time_to_live(ttl_config)
         self._usgs_state = runtime_context.get_list_state(usgs_descriptor)
 
-        gdacs_descriptor = ListStateDescriptor("gdacs_events", Types.STRING())
+        gdacs_descriptor = ListStateDescriptor(
+            "gdacs_events", Types.STRING()
+        )
         gdacs_descriptor.enable_time_to_live(ttl_config)
         self._gdacs_state = runtime_context.get_list_state(gdacs_descriptor)
 
@@ -113,24 +95,27 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
         emitted_descriptor.enable_time_to_live(ttl_config)
         self._emitted_state = runtime_context.get_state(emitted_descriptor)
 
-    # -- dedup helpers -----------------------------------------------------
+    # Deduplication helpers
 
     def _get_emitted_ids(self) -> set[str]:
         raw = self._emitted_state.value()
+
         if raw is None or not isinstance(raw, str) or not raw.strip():
             return set()
+
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
                 return {str(x) for x in parsed}
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
+
         return set()
 
     def _save_emitted_ids(self, ids: set[str]) -> None:
         self._emitted_state.update(json.dumps(sorted(ids)))
 
-    # -- correlation -------------------------------------------------------
+    # Correlation
 
     def _try_correlate(
         self,
@@ -138,13 +123,22 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
         gdacs_event: dict,
         emitted_ids: set[str],
     ):
-        """Yield a serialized correlation result when a new match is found."""
-        result = correlate_pair(usgs_event, gdacs_event, config=self.config)
+        """Yield a serialized correlation when a new match is found."""
+
+        result = correlate_pair(
+            usgs_event,
+            gdacs_event,
+            config=self.config,
+        )
+
         if result.status == "rejected":
             return
+
         if result.correlation_id in emitted_ids:
             return
+
         emitted_ids.add(result.correlation_id)
+
         yield (
             result.correlation_id,
             serialize_correlation(result),
@@ -155,11 +149,12 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
         usgs_record: str,
         ctx: KeyedCoProcessFunction.Context,
     ):
-        """Process one USGS event from the first input stream."""
+        """Process one USGS event."""
 
         wrapper = parse_event_wrapper(usgs_record)
         if wrapper is None:
             return
+
         usgs_event = event_from_wrapper(wrapper)
         if usgs_event is None:
             return
@@ -173,10 +168,16 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
             gdacs_wrapper = parse_event_wrapper(gdacs_record)
             if gdacs_wrapper is None:
                 continue
+
             gdacs_event = event_from_wrapper(gdacs_wrapper)
             if gdacs_event is None:
                 continue
-            yield from self._try_correlate(usgs_event, gdacs_event, emitted_ids)
+
+            yield from self._try_correlate(
+                usgs_event,
+                gdacs_event,
+                emitted_ids,
+            )
 
         self._save_emitted_ids(emitted_ids)
 
@@ -185,11 +186,12 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
         gdacs_record: str,
         ctx: KeyedCoProcessFunction.Context,
     ):
-        """Process one GDACS notification from the second input stream."""
+        """Process one GDACS notification."""
 
         wrapper = parse_event_wrapper(gdacs_record)
         if wrapper is None:
             return
+
         gdacs_event = event_from_wrapper(wrapper)
         if gdacs_event is None:
             return
@@ -203,24 +205,30 @@ class CorrelationCoProcessFunction(KeyedCoProcessFunction):
             usgs_wrapper = parse_event_wrapper(usgs_record)
             if usgs_wrapper is None:
                 continue
+
             usgs_event = event_from_wrapper(usgs_wrapper)
             if usgs_event is None:
                 continue
-            yield from self._try_correlate(usgs_event, gdacs_event, emitted_ids)
+
+            yield from self._try_correlate(
+                usgs_event,
+                gdacs_event,
+                emitted_ids,
+            )
 
         self._save_emitted_ids(emitted_ids)
 
 
-# ---------------------------------------------------------------------------
 # Job entry point
-# ---------------------------------------------------------------------------
 
 
 def _starting_offsets(configured: str):
     if configured == "earliest":
         return KafkaOffsetsInitializer.earliest()
+
     if configured == "latest":
         return KafkaOffsetsInitializer.latest()
+
     raise ValueError(
         "CORRELATION_KAFKA_STARTING_OFFSETS must be 'earliest' or 'latest'"
     )
@@ -237,18 +245,24 @@ def main() -> None:
 
     group_id = settings.kafka_group_id.strip()
     if not group_id:
-        raise ValueError("CORRELATION_KAFKA_GROUP_ID must not be empty")
+        raise ValueError(
+            "CORRELATION_KAFKA_GROUP_ID must not be empty"
+        )
 
     source_builder = (
         KafkaSource.builder()
         .set_bootstrap_servers(settings.kafka_bootstrap_servers)
         .set_topics(settings.kafka_topic)
         .set_group_id(group_id)
-        .set_starting_offsets(_starting_offsets(settings.kafka_starting_offsets))
+        .set_starting_offsets(
+            _starting_offsets(settings.kafka_starting_offsets)
+        )
         .set_value_only_deserializer(SimpleStringSchema())
     )
+
     if settings.kafka_bounded:
         source_builder.set_bounded(KafkaOffsetsInitializer.latest())
+
     source = source_builder.build()
 
     raw_events = env.from_source(
@@ -259,25 +273,39 @@ def main() -> None:
 
     classified = raw_events.map(
         parse_event_time_record,
-        output_type=Types.TUPLE([Types.STRING(), Types.STRING()]),
+        output_type=Types.TUPLE([
+            Types.STRING(),
+            Types.STRING(),
+        ]),
     )
 
     valid_events = (
-        classified.filter(lambda record: record[0] == VALID_EVENT)
-        .map(lambda record: record[1], output_type=Types.STRING())
+        classified
+        .filter(lambda record: record[0] == VALID_EVENT)
+        .map(
+            lambda record: record[1],
+            output_type=Types.STRING(),
+        )
     )
 
     rejected_events = (
-        classified.filter(lambda record: record[0] == REJECTED_EVENT)
-        .map(lambda record: record[1], output_type=Types.STRING())
+        classified
+        .filter(lambda record: record[0] == REJECTED_EVENT)
+        .map(
+            lambda record: record[1],
+            output_type=Types.STRING(),
+        )
     )
 
     usgs_events = (
-        valid_events.filter(is_usgs_earthquake)
+        valid_events
+        .filter(is_usgs_earthquake)
         .key_by(lambda _: GLOBAL_KEY)
     )
+
     gdacs_events = (
-        valid_events.filter(is_gdacs_notification)
+        valid_events
+        .filter(is_gdacs_notification)
         .key_by(lambda _: GLOBAL_KEY)
     )
 
@@ -285,28 +313,39 @@ def main() -> None:
 
     correlations = connected.process(
         CorrelationCoProcessFunction(config, state_ttl_ms),
-        output_type=Types.TUPLE([Types.STRING(), Types.STRING()]),
+        output_type=Types.TUPLE([
+            Types.STRING(),
+            Types.STRING(),
+        ]),
     )
 
-    # Print streams for observability (logs).
-    usgs_events.map(lambda r: r, output_type=Types.STRING()).print("CORR_USGS")
-    gdacs_events.map(lambda r: r, output_type=Types.STRING()).print("CORR_GDACS")
+    # Logs for observability.
+    usgs_events.map(
+        lambda record: record,
+        output_type=Types.STRING(),
+    ).print("CORR_USGS")
+
+    gdacs_events.map(
+        lambda record: record,
+        output_type=Types.STRING(),
+    ).print("CORR_GDACS")
+
     rejected_events.print("CORR_REJECTED")
 
-    # Sink correlation results to the existing data.features topic.
-    # Each record is a (correlation_id, JSON) tuple so Kafka keys are stable.
+    # Corrected Kafka sink configuration.
     sink = (
         KafkaSink.builder()
         .set_bootstrap_servers(settings.kafka_bootstrap_servers)
         .set_record_serializer(
             KafkaRecordSerializationSchema.builder()
+            .set_topic(settings.output_topic)
             .set_key_serialization_schema(SimpleStringSchema())
             .set_value_serialization_schema(SimpleStringSchema())
             .build()
         )
-        .set_topic(settings.output_topic)
         .build()
     )
+
     correlations.sink_to(sink)
 
     env.execute("agenticstream-cross-source-correlation")

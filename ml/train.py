@@ -6,8 +6,9 @@ from storage.sqlite_store import HistoricalStore
 from ml.model import AnomalyModel, MODEL_VERSION
 from ml.feature_pipeline import compute_and_store
 
-DEFAULT_DB = "storage/data/historical.db"
-DEFAULT_MODEL = "ml/models/isolation_forest_v1.joblib"
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DB = str(_PROJECT_ROOT / "storage" / "data" / "historical.db")
+DEFAULT_MODEL = str(_PROJECT_ROOT / "ml" / "models" / "isolation_forest_v1.joblib")
 
 
 def train(db_path=DEFAULT_DB, model_path=DEFAULT_MODEL, contamination=0.05):

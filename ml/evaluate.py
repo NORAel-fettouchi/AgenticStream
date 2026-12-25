@@ -2,10 +2,14 @@
 from __future__ import annotations
 import json
 import statistics
+from pathlib import Path
 from storage.sqlite_store import HistoricalStore
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DB = str(_PROJECT_ROOT / "storage" / "data" / "historical.db")
 
-def evaluate(db_path="storage/data/historical.db"):
+
+def evaluate(db_path=DEFAULT_DB):
     store = HistoricalStore(db_path)
     try:
         preds = store.get_predictions()

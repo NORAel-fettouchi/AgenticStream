@@ -42,16 +42,17 @@ def compute_and_store(store: HistoricalStore, nearby_events: list[dict[str, Any]
             "payload": payload,
         })
 
-        for ev in all_events:
-            feats = extract_features_for_event(ev, all_events)
-            fid = feature_id(
-                ENTITY_USGS if ev["source"] == "usgs" else ENTITY_GDACS,
-                ev["event_id"],
-                FEATURE_VERSION,
-            )
-            entity_type = ENTITY_USGS if ev["source"] == "usgs" else ENTITY_GDACS
-            store.insert_feature(fid, entity_type, ev["event_id"], FEATURE_VERSION, json.dumps(feats))
-            written += 1
+    # Process each event exactly once (O(n) instead of O(n²)).
+    for ev in all_events:
+        feats = extract_features_for_event(ev, all_events)
+        fid = feature_id(
+            ENTITY_USGS if ev["source"] == "usgs" else ENTITY_GDACS,
+            ev["event_id"],
+            FEATURE_VERSION,
+        )
+        entity_type = ENTITY_USGS if ev["source"] == "usgs" else ENTITY_GDACS
+        store.insert_feature(fid, entity_type, ev["event_id"], FEATURE_VERSION, json.dumps(feats))
+        written += 1
 
     # correlations
     crow = store._db.execute("SELECT correlation_id, result_json FROM correlations").fetchall()
