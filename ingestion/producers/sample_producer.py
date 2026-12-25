@@ -1,4 +1,4 @@
-"""Send test events to data.raw.
+"""Publish events to data.raw and provide the sample-producer CLI.
 
 Usage: python -m ingestion.producers.sample_producer [--count N] [--malformed]
 """
@@ -14,16 +14,25 @@ from ingestion.config import RAW_TOPIC, bootstrap_servers
 from ingestion.schemas.event import EventValidationError, serialize_event
 
 log = logging.getLogger("producer")
+DELIVERY_TIMEOUT_SECONDS = 20.0
+METADATA_TIMEOUT_SECONDS = 10.0
 
 
 class DeliveryError(RuntimeError):
     """Kafka did not confirm the message."""
 
 
-def producer_config(servers: str) -> dict:
+class TopicNotFoundError(RuntimeError):
+    """The required Kafka topic does not exist."""
+
+
+def producer_config(
+    servers: str,
+    client_id: str = "agenticstream-sample-producer",
+) -> dict:
     return {
         "bootstrap.servers": servers,
-        "client.id": "agenticstream-sample-producer",
+        "client.id": client_id,
         "enable.idempotence": True,  # retries cannot create duplicates in a partition
         "acks": "all",
         "message.timeout.ms": 15000,  # total time allowed, retries included
@@ -41,7 +50,13 @@ def build_event() -> dict:
     }
 
 
-def send(producer, topic: str, key: str, value: bytes, timeout: float = 20.0):
+def send(
+    producer,
+    topic: str,
+    key: str,
+    value: bytes,
+    timeout: float = DELIVERY_TIMEOUT_SECONDS,
+):
     """Send one message and wait for the broker acknowledgement."""
     result: dict = {}
 
@@ -57,43 +72,116 @@ def send(producer, topic: str, key: str, value: bytes, timeout: float = 20.0):
     return result["message"]
 
 
+def event_key(event: dict) -> str:
+    """Use a logical-event key when available, otherwise the stable event ID."""
+    payload = event["payload"]
+    logical_event_id = payload.get("logical_event_id")
+    if isinstance(logical_event_id, str) and logical_event_id.strip():
+        return logical_event_id
+    return event["event_id"]
+
+
 def publish(producer, event: dict, topic: str = RAW_TOPIC):
     """Validate, serialize and send an event. The key keeps related events ordered."""
     value = serialize_event(event)
-    return send(producer, topic, event.get("repository", event["source"]), value)
+    return send(producer, topic, event_key(event), value)
 
 
-def main() -> int:
+class KafkaEventPublisher:
+    """Validated synchronous publisher shared by ingestion applications."""
+
+    def __init__(
+        self,
+        producer: Producer,
+        topic: str = RAW_TOPIC,
+        delivery_timeout: float = DELIVERY_TIMEOUT_SECONDS,
+    ) -> None:
+        self.producer = producer
+        self.topic = topic
+        self.delivery_timeout = delivery_timeout
+        self._closed = False
+
+    def verify_topic(self) -> None:
+        """Fail before ingestion if the configured topic is unavailable."""
+        metadata = self.producer.list_topics(timeout=METADATA_TIMEOUT_SECONDS)
+        if self.topic not in metadata.topics:
+            raise TopicNotFoundError(
+                f"Topic {self.topic} does not exist. "
+                "Check: docker compose logs kafka-init"
+            )
+
+    def publish(self, event: dict):
+        """Validate and publish one event, waiting for its delivery result."""
+        if self._closed:
+            raise DeliveryError("publisher is closed")
+        value = serialize_event(event)
+        return send(
+            self.producer,
+            self.topic,
+            event_key(event),
+            value,
+            timeout=self.delivery_timeout,
+        )
+
+    def flush(self, timeout: float = DELIVERY_TIMEOUT_SECONDS) -> None:
+        """Wait for any queued Kafka messages and fail if they remain."""
+        remaining = self.producer.flush(timeout)
+        if remaining:
+            raise DeliveryError(f"{remaining} message(s) remain after {timeout} s")
+
+    def close(self) -> None:
+        """Flush outstanding messages once; confluent Producer has no close API."""
+        if self._closed:
+            return
+        try:
+            self.flush(self.delivery_timeout)
+        finally:
+            self._closed = True
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send test events to data.raw")
     parser.add_argument("--count", type=int, default=1, help="number of valid events")
     parser.add_argument("--malformed", action="store_true", help="also send one invalid message")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     servers = bootstrap_servers()
+    publisher: KafkaEventPublisher | None = None
+    exit_code = 0
     try:
-        producer = Producer(producer_config(servers))
-        metadata = producer.list_topics(timeout=10)  # fails fast if Kafka is unreachable
-        if RAW_TOPIC not in metadata.topics:
-            log.error("Topic %s does not exist. Check: docker compose logs kafka-init", RAW_TOPIC)
-            return 1
+        publisher = KafkaEventPublisher(Producer(producer_config(servers)))
+        publisher.verify_topic()
 
         for _ in range(args.count):
             event = build_event()
-            message = publish(producer, event)
+            message = publisher.publish(event)
             log.info("Delivered event_id=%s to %s partition=%d offset=%d",
                      event["event_id"], message.topic(), message.partition(), message.offset())
 
         if args.malformed:
-            send(producer, RAW_TOPIC, "test", b"{this is not json")
+            send(
+                publisher.producer,
+                RAW_TOPIC,
+                "test",
+                b"{this is not json",
+                timeout=publisher.delivery_timeout,
+            )
             log.info("Delivered one malformed message (for the consumer test)")
     except KafkaException as exc:
         log.error("Kafka error with %s: %s", servers, exc)
-        return 1
-    except (DeliveryError, EventValidationError, BufferError) as exc:
+        exit_code = 1
+    except (DeliveryError, EventValidationError, TopicNotFoundError, BufferError) as exc:
         log.error("Event not sent: %s", exc)
-        return 1
-    return 0
+        exit_code = 1
+    finally:
+        if publisher is not None:
+            try:
+                publisher.close()
+            except (DeliveryError, KafkaException) as exc:
+                log.error("Kafka publisher shutdown failed: %s", exc)
+                exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":
