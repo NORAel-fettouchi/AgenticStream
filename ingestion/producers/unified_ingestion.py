@@ -12,7 +12,11 @@ from typing import Protocol, Sequence
 
 from confluent_kafka import KafkaException, Producer
 
-from ingestion.config import bootstrap_servers
+from ingestion.config import (
+    bootstrap_servers,
+    outbox_busy_timeout_ms,
+    outbox_database_path,
+)
 from ingestion.connectors.gdacs import GdacsConnector, GdacsConnectorError
 from ingestion.connectors.open_meteo import (
     OpenMeteoConnector,
@@ -26,6 +30,12 @@ from ingestion.producers.sample_producer import (
     KafkaEventPublisher,
     TopicNotFoundError,
     producer_config,
+)
+from ingestion.outbox import (
+    DispatcherAlreadyRunningError,
+    OutboxDispatcher,
+    OutboxError,
+    OutboxStore,
 )
 from ingestion.schemas.event import EventValidationError
 
@@ -48,12 +58,6 @@ SOURCE_ERRORS = (
     OpenMeteoConnectorError,
     OpenMeteoFetchError,
     GdacsConnectorError,
-)
-PUBLISH_ERRORS = (
-    KafkaException,
-    DeliveryError,
-    EventValidationError,
-    BufferError,
 )
 
 
@@ -90,9 +94,10 @@ def initialize_connectors(
 
 def run_once(
     connectors: dict[str, EventConnector],
-    publisher: KafkaEventPublisher,
+    outbox: OutboxStore,
+    dispatcher: OutboxDispatcher,
 ) -> dict[str, dict[str, int]]:
-    """Fetch and publish each configured source independently once."""
+    """Fetch each source, durably enqueue its events, then dispatch pending rows."""
     cycle_started = time.monotonic()
     results: dict[str, dict[str, int]] = {}
 
@@ -101,7 +106,12 @@ def run_once(
         try:
             events = connector.fetch_once()
         except SOURCE_ERRORS as exc:
-            results[source] = {"fetched": 0, "published": 0, "errors": 1}
+            results[source] = {
+                "fetched": 0,
+                "queued": 0,
+                "published": 0,
+                "errors": 1,
+            }
             log.error(
                 "Source ingestion failed: source=%s error=%s "
                 "duration_seconds=%.3f",
@@ -111,57 +121,66 @@ def run_once(
             )
             continue
 
-        published_count = 0
+        queued_count = 0
         error_count = 0
         for event in events:
             try:
-                message = publisher.publish(event)
-            except PUBLISH_ERRORS as exc:
+                inserted = outbox.enqueue(event)
+            except (OutboxError, EventValidationError) as exc:
                 error_count += 1
-                event_id = event.get("event_id", "<missing>")
+                event_id = (
+                    event.get("event_id", "<missing>")
+                    if isinstance(event, dict)
+                    else "<invalid>"
+                )
                 log.error(
-                    "Event publication failed: source=%s event_id=%s error=%s",
+                    "Event was not queued: source=%s event_id=%s error=%s",
                     source,
                     event_id,
                     exc,
                 )
                 continue
-
-            published_count += 1
-            log.debug(
-                "Event delivered: source=%s event_id=%s topic=%s "
-                "partition=%d offset=%d",
-                source,
-                event["event_id"],
-                message.topic(),
-                message.partition(),
-                message.offset(),
-            )
+            if inserted:
+                queued_count += 1
 
         results[source] = {
             "fetched": len(events),
-            "published": published_count,
+            "queued": queued_count,
+            "published": 0,
             "errors": error_count,
         }
         log.info(
-            "Source cycle complete: source=%s fetched=%d published=%d "
+            "Source cycle complete: source=%s fetched=%d queued=%d "
             "errors=%d duration_seconds=%.3f",
             source,
             len(events),
-            published_count,
+            queued_count,
             error_count,
             time.monotonic() - source_started,
         )
 
+    dispatch_result = dispatcher.dispatch_pending()
+    by_source = dispatch_result["by_source"]
+    for source, source_result in by_source.items():
+        result = results.setdefault(
+            source,
+            {"fetched": 0, "queued": 0, "published": 0, "errors": 0},
+        )
+        result["published"] += source_result["published"]
+        result["errors"] += source_result["failed"]
+
     total_fetched = sum(result["fetched"] for result in results.values())
+    total_queued = sum(result["queued"] for result in results.values())
     total_published = sum(result["published"] for result in results.values())
     total_errors = sum(result["errors"] for result in results.values())
     log.info(
-        "Unified ingestion cycle complete: sources=%d fetched=%d published=%d "
-        "errors=%d duration_seconds=%.3f",
+        "Unified ingestion cycle complete: sources=%d fetched=%d queued=%d "
+        "published=%d pending=%d errors=%d duration_seconds=%.3f",
         len(results),
         total_fetched,
+        total_queued,
         total_published,
+        outbox.status_counts().get("PENDING", 0),
         total_errors,
         time.monotonic() - cycle_started,
     )
@@ -170,11 +189,12 @@ def run_once(
 
 def run_polling(
     connectors: dict[str, EventConnector],
-    publisher: KafkaEventPublisher,
+    outbox: OutboxStore,
+    dispatcher: OutboxDispatcher,
     stop_event: threading.Event | None = None,
 ) -> None:
-    """Poll each source at its own interval using a lightweight serial loop."""
-    if not connectors:
+    """Poll sources and retry pending rows with a lightweight serial loop."""
+    if not connectors and not outbox.status_counts().get("PENDING", 0):
         return
 
     stop = stop_event if stop_event is not None else threading.Event()
@@ -191,14 +211,34 @@ def run_polling(
                 source: connectors[source]
                 for source in due_sources
             }
-            run_once(due_connectors, publisher)
+            run_once(due_connectors, outbox, dispatcher)
             completed_at = time.monotonic()
             for source in due_sources:
                 next_poll[source] = (
                     completed_at + connectors[source].poll_interval_seconds
                 )
+        else:
+            dispatch_result = dispatcher.dispatch_pending()
+            if dispatch_result["attempted"]:
+                log.info(
+                    "Outbox retry cycle complete: attempted=%d published=%d "
+                    "failed=%d pending=%d",
+                    dispatch_result["attempted"],
+                    dispatch_result["published"],
+                    dispatch_result["failed"],
+                    outbox.status_counts().get("PENDING", 0),
+                )
 
-        delay = max(0.0, min(next_poll.values()) - time.monotonic())
+        next_delays = [
+            max(0.0, due_at - time.monotonic())
+            for due_at in next_poll.values()
+        ]
+        retry_delay = dispatcher.seconds_until_next_attempt()
+        if retry_delay is not None:
+            next_delays.append(retry_delay)
+        if not next_delays:
+            return
+        delay = min(next_delays)
         if stop.wait(delay):
             break
 
@@ -223,8 +263,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         with ExitStack() as resource_stack:
             connectors = initialize_connectors(resource_stack)
             if not connectors:
-                log.error("No ingestion source could be initialized")
-                return 1
+                log.warning(
+                    "No ingestion source is configured; pending outbox rows "
+                    "will still be dispatched"
+                )
+
+            outbox = OutboxStore(
+                outbox_database_path(),
+                busy_timeout_ms=outbox_busy_timeout_ms(),
+            )
+            resource_stack.callback(outbox.close)
 
             publisher = KafkaEventPublisher(
                 Producer(
@@ -235,20 +283,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             resource_stack.callback(publisher.close)
+            dispatcher = OutboxDispatcher(outbox, publisher)
+            dispatcher.acquire_lock()
+            resource_stack.callback(dispatcher.close)
             publisher.verify_topic()
 
             if args.once:
-                run_once(connectors, publisher)
+                run_once(connectors, outbox, dispatcher)
             else:
-                run_polling(connectors, publisher)
+                run_polling(connectors, outbox, dispatcher)
     except KeyboardInterrupt:
         log.info("Unified ingestion stopped by user")
     except (
         KafkaException,
         TopicNotFoundError,
+        DispatcherAlreadyRunningError,
         DeliveryError,
         BufferError,
         ValueError,
+        OutboxError,
     ) as exc:
         log.error("Unified ingestion failed: %s", exc)
         return 1
