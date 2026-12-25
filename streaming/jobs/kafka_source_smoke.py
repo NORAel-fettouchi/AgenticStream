@@ -1,6 +1,9 @@
 
+"""Kafka source smoke test with JSON parsing and event-time assignment."""
+
 from pyflink.common import Types, WatermarkStrategy
 from pyflink.common.serialization import SimpleStringSchema
+from pyflink.common.watermark_strategy import TimestampAssigner
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.datastream.connectors.kafka import (
     KafkaSource,
@@ -13,6 +16,17 @@ from streaming.event_parser import (
     parse_event_time_record,
 )
 from streaming.event_time import epoch_millis_from_record
+
+
+class EventTimeTimestampAssigner(TimestampAssigner):
+    """Extract event timestamps from normalized AgenticStream records."""
+
+    def extract_timestamp(
+        self,
+        value: str,
+        record_timestamp: int,
+    ) -> int:
+        return epoch_millis_from_record(value, record_timestamp)
 
 
 def main():
@@ -38,26 +52,39 @@ def main():
 
     classified = raw_events.map(
         parse_event_time_record,
-        output_type=Types.TUPLE([Types.STRING(), Types.STRING()]),
+        output_type=Types.TUPLE([
+            Types.STRING(),
+            Types.STRING(),
+        ]),
     )
 
     valid_events = (
-        classified.filter(lambda record: record[0] == VALID_EVENT)
-        .map(lambda record: record[1], output_type=Types.STRING())
+        classified
+        .filter(lambda record: record[0] == VALID_EVENT)
+        .map(
+            lambda record: record[1],
+            output_type=Types.STRING(),
+        )
     )
+
     rejected_events = (
-        classified.filter(lambda record: record[0] == REJECTED_EVENT)
-        .map(lambda record: record[1], output_type=Types.STRING())
+        classified
+        .filter(lambda record: record[0] == REJECTED_EVENT)
+        .map(
+            lambda record: record[1],
+            output_type=Types.STRING(),
+        )
     )
 
     valid_events = valid_events.assign_timestamps_and_watermarks(
         WatermarkStrategy.no_watermarks().with_timestamp_assigner(
-            epoch_millis_from_record
+            EventTimeTimestampAssigner()
         )
     )
 
     valid_events.print("VALID_EVENT")
     rejected_events.print("REJECTED_EVENT")
+
     env.execute("agenticstream-json-parsing-smoke")
 
 
