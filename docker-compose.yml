@@ -1,0 +1,76 @@
+name: agenticstream
+
+x-kafka-image: &kafka-image apache/kafka:4.3.1
+
+services:
+  kafka:
+    image: *kafka-image
+    hostname: kafka
+    ports:
+      # Reachable from this computer only, not from the local network
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
+    environment:
+      # KRaft: this single node is both broker and controller
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # PLAINTEXT = other containers, PLAINTEXT_HOST = Windows host
+      KAFKA_LISTENERS: PLAINTEXT://:19092,PLAINTEXT_HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092,PLAINTEXT_HOST://127.0.0.1:${KAFKA_HOST_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Persistent data (without this, data is written outside the volume)
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+      # Single broker: internal topics cannot be replicated
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+
+      # Topics are created only by kafka-init
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      # Resource limits for 8 GB computers
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 3
+      KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: 3
+      KAFKA_LOG_RETENTION_HOURS: 72
+      KAFKA_LOG_RETENTION_BYTES: 104857600   # 100 MB per partition
+      KAFKA_LOG_SEGMENT_BYTES: 26214400      # 25 MB
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    mem_limit: 1g
+    restart: unless-stopped
+    healthcheck:
+      # The small heap keeps this extra JVM inside the container memory limit
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=-Xmx128m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  kafka-init:
+    image: *kafka-image
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVER: kafka:19092
+      KAFKA_HEAP_OPTS: "-Xmx128m"
+    volumes:
+      - ./kafka/scripts:/opt/agenticstream/scripts:ro
+      - ./kafka/config:/opt/agenticstream/config:ro
+    entrypoint: ["/bin/bash", "/opt/agenticstream/scripts/create-topics.sh"]
+    mem_limit: 384m
+    restart: "no"
+
+volumes:
+  kafka-data:

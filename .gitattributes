@@ -1,0 +1,4 @@
+* text=auto
+# Files read inside Linux containers must keep LF line endings on Windows
+*.sh   text eol=lf
+*.conf text eol=lf
